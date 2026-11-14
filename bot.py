@@ -423,7 +423,10 @@ def build_dclone_embed(payload: dict) -> discord.Embed:
     by_key = {}
     newest_ts = 0
     for s in servers:
-        key = (bool(s.get("ladder")), bool(s.get("hardcore")), s.get("region"))
+        if not s.get("rotw"):
+            continue  # Reign of the Warlock servers only
+        region = (s.get("region") or "").replace("Rotw", "")  # "AmericasRotw" -> "Americas"
+        key = (bool(s.get("ladder")), bool(s.get("hardcore")), region)
         by_key[key] = s.get("progress")
         ts = (s.get("lastUpdate") or {}).get("seconds") or 0
         newest_ts = max(newest_ts, ts)
@@ -458,6 +461,7 @@ def dclone_last_ts(payload: dict):
     stamps = [
         (s.get("lastUpdate") or {}).get("seconds") or 0
         for s in (payload.get("servers") or [])
+        if s.get("rotw")
     ]
     return max(stamps) if stamps and max(stamps) else None
 
