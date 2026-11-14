@@ -3,6 +3,7 @@ import logging.handlers
 import os
 from datetime import datetime, timedelta, timezone
 
+import aiohttp
 import discord
 from discord.ext import tasks
 
@@ -59,6 +60,36 @@ SLOT_LABELS = {
     "world_boss": "World Boss",
 }
 
+# ---------------------------
+# D2RUNEWIZARD API (D2R Terror Zone + Diablo Clone)
+# ---------------------------
+# No token needed - just three identifying headers. Fair-use rules from
+# https://d2runewizard.com/integration :
+#   - always show a disclaimer linking back to the response's providedBy URL
+#     (done in the embed descriptions below)
+#   - don't poll faster than the endpoint's cache TTL
+#   - don't redistribute the data beyond this app
+TZ_URL = "https://d2runewizard.com/api/trackers/terror-zone"
+DCLONE_URL = "https://d2runewizard.com/api/trackers/diablo-clone"
+TZ_PROVIDED_BY = "https://d2runewizard.com/terror-zone-tracker"
+DCLONE_PROVIDED_BY = "https://d2runewizard.com/diablo-clone-tracker"
+D2R_REPO_URL = "https://github.com/Bolthorrr/Diablo-Event-Bot"
+DCLONE_POLL_SECONDS = 60  # documented cache TTL for the DClone endpoint
+
+# The contact email is read from the environment instead of being hardcoded,
+# since this repo is public. Set it with:
+#   flyctl secrets set D2R_CONTACT=you@example.com
+D2R_CONTACT = os.environ.get("D2R_CONTACT", "")
+
+
+def d2r_headers() -> dict:
+    return {
+        "D2R-Contact": D2R_CONTACT,
+        "D2R-Platform": "Discord",
+        "D2R-Repo": D2R_REPO_URL,
+    }
+
+
 # How many recent messages to scan on startup to backfill anything missed
 # while the bot was offline (deploys, crashes, restarts).
 HISTORY_SCAN_LIMIT = 200
@@ -66,14 +97,13 @@ HISTORY_SCAN_LIMIT = 200
 # If a slot hasn't updated within this long, something upstream is likely
 # broken - alert instead of waiting for someone to notice by eye.
 #
-# D4 events are sourced the same way D2R always has been: Discord's "Follow
-# Channel" crossposting another server's announcement channel into our
-# #event-integration. Wowhead's old webhook died (see identify_slot); D4 is
-# now fed by following Helltides.com's own helltide-alerts/legion-alerts/
-# worldboss-alerts channels instead, so these thresholds mean the same thing
-# they always did for D2R: "how long since a real event update came through,"
-# set generously above each event's real-world cadence (Legion ~25-30 min,
-# Helltide ~1-2h between state-change posts, World Boss ~3.5-4h).
+# D4 events are sourced from Discord's "Follow Channel" crossposting
+# Helltides.com's alert channels into #event-integration (see identify_slot).
+#
+# D2R events (Terror Zone, Diablo Clone) are now polled directly from the
+# d2runewizard API. For those, "last updated" is the API's own lastUpdate
+# timestamp (when a player last reported), so a stale alert means either the
+# API is unreachable/erroring OR nobody has reported in a while.
 STALE_THRESHOLDS = {
     "d4": {
         "helltide": timedelta(hours=3),
@@ -89,20 +119,15 @@ STALENESS_CHECK_INTERVAL_MINUTES = 30
 
 # Once an episode has been alerted, re-send a reminder every this-often while
 # it's STILL stale, instead of going silent forever after the first alert.
-# Without this, a source that never recovers (e.g. a webhook you removed and
-# didn't replace) only ever pages once, then never again - which is exactly
-# what happened to the D4 alerts.
 STALE_REMINDER_INTERVAL = timedelta(days=1)
 
 
 def embed_to_stored_dict(embed: discord.Embed) -> dict:
     """
     Converts an embed to a dict for storage, stripping the 'url' field.
-    Wowhead reuses the same url across multiple D4 embeds (e.g. World Boss
-    and Legion Event both point to the same event-timers page) - Discord's
-    client silently merges embeds in one message that share an identical
-    url into a single visual "gallery," dropping the others' visible
-    content. Stripping url avoids that merge; titles just stop being
+    Discord's client silently merges embeds in one message that share an
+    identical url into a single visual "gallery," dropping the others'
+    visible content. Stripping url avoids that merge; titles just stop being
     clickable links, which is a fine tradeoff.
     """
     data = embed.to_dict()
@@ -112,25 +137,19 @@ def embed_to_stored_dict(embed: discord.Embed) -> dict:
 
 def identify_slot(embed: discord.Embed, author_name: str):
     """
-    Maps an incoming channel message to (group, slot).
+    Maps an incoming #event-integration message to (group, slot).
 
-    D2R embeds have NO title - the identifying text is the crossposted
-    message's author name instead (the followed server/channel label), so
-    we check that.
+    Only D4 events arrive this way now. Helltides.com's alert embeds always
+    have a title (e.g. "Helltide Active", "Legion Starting Soon", "World Boss
+    Spawning Soon") and the title text stays stable across whatever state the
+    event is in, so a simple substring check is robust to wording changes.
 
-    D4 events are matched on embed title instead, since Helltides.com's
-    alert embeds always have one (e.g. "Helltide Active", "Legion Starting
-    Soon", "World Boss Spawning Soon") and the title text stays stable
-    across whatever state the event is in (starting/active/ending), so a
-    simple substring check is robust to wording changes on their end.
+    D2R Terror Zone / Diablo Clone are no longer read from followed channels
+    - they're polled straight from the d2runewizard API (see poll_* below),
+    so any leftover D2R follows in #event-integration are simply ignored.
     """
     title = (embed.title or "").lower()
-    author = (author_name or "").lower()
 
-    if "#terror-zone" in author or "#terror-zone" in title:
-        return "d2r", "terror_zone"
-    if "#dclone-status" in author or "#dclone-status" in title:
-        return "d2r", "dclone"
     if "helltide" in title:
         return "d4", "helltide"
     if "legion" in title:
@@ -143,13 +162,14 @@ def identify_slot(embed: discord.Embed, author_name: str):
 async def catch_up_on_missed_events(integration_channel: discord.TextChannel) -> None:
     """
     Scans recent message history in the integration channel and backfills
-    any slot that's missing from state. Handles the case where a message
+    any D4 slot that's missing from state. Handles the case where a message
     arrived while the bot was offline (deploy, crash, restart) and would
     otherwise be permanently missed, since Discord doesn't replay gateway
-    events for time the bot was disconnected.
+    events for time the bot was disconnected. (D2R doesn't need this - the
+    API pollers fetch fresh data immediately on startup.)
     """
     found = set()
-    all_slots = {("d2r", s) for s in D2R_SLOT_ORDER} | {("d4", s) for s in D4_SLOT_ORDER}
+    all_slots = {("d4", s) for s in D4_SLOT_ORDER}
 
     async for message in integration_channel.history(limit=HISTORY_SCAN_LIMIT):
         if not message.embeds:
@@ -192,12 +212,11 @@ async def rebuild_and_send(channel: discord.TextChannel, group: str) -> None:
         )
 
         # Everything - reconstruction AND the truthiness check right after it -
-        # is now inside this try/except. discord.Embed defines __len__, which
+        # is inside this try/except. discord.Embed defines __len__, which
         # Python uses for truthiness when __bool__ isn't defined, so a plain
-        # "if rebuilt:" check can itself raise for certain embed shapes - and
-        # that was happening OUTSIDE the old try/except, aborting this whole
-        # function silently with nothing logged. This guarantees one embed
-        # (real or placeholder) always gets appended per slot, no matter what.
+        # "if rebuilt:" check can itself raise for certain embed shapes.
+        # This guarantees one embed (real or placeholder) always gets appended
+        # per slot, no matter what.
         try:
             if data:
                 rebuilt = discord.Embed.from_dict(data)
@@ -211,12 +230,8 @@ async def rebuild_and_send(channel: discord.TextChannel, group: str) -> None:
             )
             embeds.append(placeholder)
 
-
     header = GROUP_HEADERS[group]
 
-    # Diagnostic: log exactly what we're about to send, so if Discord ever shows
-    # something different than this, we know for certain it's not a bug in how
-    # this list gets built.
     logger.info(
         "About to send %s message with %d embeds: %s",
         group, len(embeds), [e.title for e in embeds],
@@ -250,16 +265,209 @@ async def rebuild_and_send(channel: discord.TextChannel, group: str) -> None:
         logger.error("Discord API error sending/editing standing message for %s: %s", group, exc)
 
 
+# ---------------------------
+# D2R API POLLERS
+# ---------------------------
+async def fetch_d2r_json(url: str):
+    """
+    GETs a d2runewizard endpoint with the required headers. Returns
+    (payload, retry_delay_seconds). payload is None on any failure, and
+    retry_delay_seconds is how long to wait before trying again.
+    """
+    if not D2R_CONTACT:
+        logger.error("D2R_CONTACT env var is not set - d2runewizard requires it. Skipping poll of %s.", url)
+        return None, 600
+
+    try:
+        timeout = aiohttp.ClientTimeout(total=15)
+        async with aiohttp.ClientSession(headers=d2r_headers(), timeout=timeout) as session:
+            async with session.get(url) as resp:
+                if resp.status != 200:
+                    body = (await resp.text())[:300]
+                    logger.error("d2runewizard %s returned HTTP %s: %s", url, resp.status, body)
+                    # A 401 (bad/missing headers) is cached for 600s upstream.
+                    return None, 600 if resp.status == 401 else 120
+                return await resp.json(content_type=None), None
+    except Exception:
+        logger.exception("Failed to fetch %s", url)
+        return None, 120
+
+
+async def apply_d2r_update(slot: str, embed: discord.Embed, last_ts) -> None:
+    """
+    Stores a freshly built D2R embed + the API's own last-update time, and
+    re-renders the standing message only if the embed content changed.
+    """
+    new_data = embed_to_stored_dict(embed)
+    changed = state["d2r_embeds"].get(slot) != new_data
+    state["d2r_embeds"][slot] = new_data
+
+    if last_ts:
+        state["d2r_last_updated"][slot] = datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat()
+    elif slot not in state["d2r_last_updated"]:
+        state["d2r_last_updated"][slot] = datetime.now(timezone.utc).isoformat()
+
+    save_state(STATE_FILE_PATH, state)
+
+    if changed:
+        tracker_channel = bot.get_channel(TRACKER_CHANNEL_ID)
+        if tracker_channel is None:
+            logger.error("Tracker channel %s not found - check TRACKER_CHANNEL_ID and bot permissions.", TRACKER_CHANNEL_ID)
+            return
+        await rebuild_and_send(tracker_channel, "d2r")
+        logger.info("D2R %s updated and message re-rendered.", slot)
+
+
+def act_label(act: str) -> str:
+    act = act or ""
+    return f"Act {act[3:]}" if act.lower().startswith("act") else act
+
+
+def build_terror_zone_embed(tz: dict) -> discord.Embed:
+    best = tz.get("highestProbabilityZone") or {}
+    zone = best.get("zone")
+    amount = best.get("amount") or 0
+    last_ts = (tz.get("lastUpdate") or {}).get("seconds")
+    link = f"[d2runewizard.com]({tz.get('providedBy') or TZ_PROVIDED_BY})"
+
+    lines = []
+    if zone and amount > 0:
+        lines.append(f"**{zone}**")
+        detail = [act_label(best.get("act"))]
+        prob = best.get("probability")
+        if isinstance(prob, (int, float)):
+            pct = prob * 100 if prob <= 1 else prob
+            detail.append(f"{pct:.0f}% confidence")
+        detail.append(f"{amount} report{'s' if amount != 1 else ''}")
+        lines.append(" · ".join(d for d in detail if d))
+    else:
+        lines.append("_No reports yet for this rotation._")
+
+    if last_ts:
+        lines.append(f"Last reported <t:{int(last_ts)}:R>")
+    lines.append(f"Data: {link}")
+
+    return discord.Embed(
+        title="Terror Zone",
+        description="\n".join(lines),
+        color=discord.Color.dark_red(),
+    )
+
+
+def next_tz_poll_delay(tz: dict) -> float:
+    """
+    Honors the documented cache TTL: 30s minimum, 60s once there are
+    reports, amount*60s when amount > 3 - but never longer than the time
+    until the next 30-minute rotation boundary, so we always re-check right
+    after a rotation.
+    """
+    amount = (tz.get("highestProbabilityZone") or {}).get("amount") or 0
+    if amount <= 0:
+        ttl = 30
+    elif amount <= 3:
+        ttl = 60
+    else:
+        ttl = amount * 60
+
+    now = datetime.now(timezone.utc)
+    next_boundary = now.replace(second=0, microsecond=0) + timedelta(minutes=30 - now.minute % 30)
+    until_boundary = (next_boundary - now).total_seconds() + 2
+    return max(30.0, min(float(ttl), until_boundary))
+
+
+@tasks.loop(seconds=60)
+async def poll_terror_zone():
+    delay = 60.0
+    try:
+        payload, retry = await fetch_d2r_json(TZ_URL)
+        if payload is None:
+            delay = retry
+        else:
+            tz = payload["terrorZone"]
+            embed = build_terror_zone_embed(tz)
+            await apply_d2r_update("terror_zone", embed, (tz.get("lastUpdate") or {}).get("seconds"))
+            delay = next_tz_poll_delay(tz)
+    except Exception:
+        logger.exception("poll_terror_zone failed")
+        delay = 120.0
+    poll_terror_zone.change_interval(seconds=delay)
+
+
+def build_dclone_embed(payload: dict) -> discord.Embed:
+    servers = payload.get("servers") or []
+    link = f"[d2runewizard.com]({payload.get('providedBy') or DCLONE_PROVIDED_BY})"
+
+    by_key = {}
+    newest_ts = 0
+    for s in servers:
+        key = (bool(s.get("ladder")), bool(s.get("hardcore")), s.get("region"))
+        by_key[key] = s.get("progress")
+        ts = (s.get("lastUpdate") or {}).get("seconds") or 0
+        newest_ts = max(newest_ts, ts)
+
+    desc = []
+    if newest_ts:
+        desc.append(f"Last reported <t:{int(newest_ts)}:R>")
+    desc.append(f"Data: {link}")
+
+    embed = discord.Embed(
+        title="Diablo Clone",
+        description="\n".join(desc),
+        color=discord.Color.dark_orange(),
+    )
+
+    for ladder, hardcore, label in [
+        (True, False, "Ladder Softcore"),
+        (True, True, "Ladder Hardcore"),
+        (False, False, "Non-Ladder Softcore"),
+        (False, True, "Non-Ladder Hardcore"),
+    ]:
+        rows = []
+        for region in ("Americas", "Europe", "Asia"):
+            progress = by_key.get((ladder, hardcore, region))
+            rows.append(f"{region}: **{progress}/6**" if progress else f"{region}: —")
+        embed.add_field(name=label, value="\n".join(rows), inline=True)
+
+    return embed
+
+
+def dclone_last_ts(payload: dict):
+    stamps = [
+        (s.get("lastUpdate") or {}).get("seconds") or 0
+        for s in (payload.get("servers") or [])
+    ]
+    return max(stamps) if stamps and max(stamps) else None
+
+
+@tasks.loop(seconds=DCLONE_POLL_SECONDS)
+async def poll_dclone():
+    delay = float(DCLONE_POLL_SECONDS)
+    try:
+        payload, retry = await fetch_d2r_json(DCLONE_URL)
+        if payload is None:
+            delay = retry
+        else:
+            embed = build_dclone_embed(payload)
+            await apply_d2r_update("dclone", embed, dclone_last_ts(payload))
+    except Exception:
+        logger.exception("poll_dclone failed")
+        delay = 120.0
+    poll_dclone.change_interval(seconds=delay)
+
+
+STALE_HINTS = {
+    "d2r": "the d2runewizard API may be unreachable, or no one has reported recently.",
+    "d4": "the source webhook/feed may be down. Check `#event-integration`.",
+}
+
+
 @tasks.loop(minutes=STALENESS_CHECK_INTERVAL_MINUTES)
 async def check_staleness():
     """
     Compares each tracker's last-updated time against its expected cadence.
-    If something's gone quiet for way longer than normal, that's a strong
-    signal the upstream source (Wowhead's webhook, the D2R followed channel)
-    has broken - post an alert, then a reminder every STALE_REMINDER_INTERVAL
-    for as long as it's still stale (instead of alerting once and going
-    permanently silent), and clear it automatically once fresh data
-    comes back in.
+    If something's gone quiet for way longer than normal, post an alert,
+    then a reminder every STALE_REMINDER_INTERVAL for as long as it's still
+    stale, and clear it automatically once fresh data comes back in.
     """
     logger.info("Running staleness check...")
 
@@ -270,9 +478,7 @@ async def check_staleness():
 
     now = datetime.now(timezone.utc)
     # alerted: key -> ISO timestamp of the last alert sent for that episode.
-    # (Migrates transparently from the old list-of-keys format, where every
-    # existing entry is treated as "alerted just now" so reminders start
-    # counting fresh instead of firing immediately on the next check.)
+    # (Migrates transparently from the old list-of-keys format.)
     raw_alerted = state.get("stale_alerted", {})
     if isinstance(raw_alerted, list):
         alerted = {key: now.isoformat() for key in raw_alerted}
@@ -302,8 +508,7 @@ async def check_staleness():
                     verb = "still hasn't" if last_alert_str else "hasn't"
                     await alert_channel.send(
                         f"⚠️ **{SLOT_LABELS[slot]}** ({group.upper()}) {verb} updated in "
-                        f"{age.days}d {age.seconds // 3600}h - the source webhook/feed may be down. "
-                        f"Check `#event-integration`."
+                        f"{age.days}d {age.seconds // 3600}h - {STALE_HINTS[group]}"
                     )
                     alerted[key] = now.isoformat()
                     changed = True
@@ -321,9 +526,8 @@ async def check_staleness():
 @check_staleness.error
 async def check_staleness_error(error: Exception):
     # tasks.loop silently stops forever on an unhandled exception with no
-    # log anywhere by default - this is what would have been hiding a bug
-    # like that. Log it in full, then restart the loop so a single bad tick
-    # doesn't permanently kill monitoring.
+    # log anywhere by default. Log it in full, then restart the loop so a
+    # single bad tick doesn't permanently kill monitoring.
     logger.exception("check_staleness task crashed: %s", error)
     if not check_staleness.is_running():
         check_staleness.restart()
@@ -348,6 +552,13 @@ async def on_ready():
     await catch_up_on_missed_events(integration_channel)
     await rebuild_and_send(tracker_channel, "d2r")
     await rebuild_and_send(tracker_channel, "d4")
+
+    if not poll_terror_zone.is_running():
+        poll_terror_zone.start()
+        logger.info("Terror Zone poller started.")
+    if not poll_dclone.is_running():
+        poll_dclone.start()
+        logger.info("Diablo Clone poller started (every %ds).", DCLONE_POLL_SECONDS)
 
     if not check_staleness.is_running():
         check_staleness.start()
