@@ -1,3 +1,4 @@
+import json
 import logging
 import logging.handlers
 import os
@@ -287,7 +288,17 @@ async def fetch_d2r_json(url: str):
                     logger.error("d2runewizard %s returned HTTP %s: %s", url, resp.status, body)
                     # A 401 (bad/missing headers) is cached for 600s upstream.
                     return None, 600 if resp.status == 401 else 120
-                return await resp.json(content_type=None), None
+                body = await resp.text()
+                if not body.strip():
+                    # Seen on the Terror Zone endpoint: HTTP 200 with a
+                    # zero-length body. Treat it as an upstream outage and
+                    # back off - never fall through with no retry delay.
+                    logger.warning(
+                        "d2runewizard %s returned HTTP 200 with an EMPTY body "
+                        "(upstream issue) - retrying in 120s.", url,
+                    )
+                    return None, 120
+                return json.loads(body), None
     except Exception:
         logger.exception("Failed to fetch %s", url)
         return None, 120
@@ -379,18 +390,30 @@ def next_tz_poll_delay(tz: dict) -> float:
 async def poll_terror_zone():
     delay = 60.0
     try:
+        logger.info("Polling Terror Zone endpoint...")
         payload, retry = await fetch_d2r_json(TZ_URL)
         if payload is None:
             delay = retry
+            logger.warning("Terror Zone poll returned no payload - retrying in %ss", retry)
         else:
-            tz = payload["terrorZone"]
-            embed = build_terror_zone_embed(tz)
-            await apply_d2r_update("terror_zone", embed, (tz.get("lastUpdate") or {}).get("seconds"))
-            delay = next_tz_poll_delay(tz)
+            tz = payload.get("terrorZone")
+            if not tz:
+                logger.error("Terror Zone response has no 'terrorZone' key: %s", str(payload)[:500])
+                delay = 120.0
+            else:
+                logger.info(
+                    "Terror Zone payload: best=%r lastUpdate=%r",
+                    tz.get("highestProbabilityZone"), tz.get("lastUpdate"),
+                )
+                embed = build_terror_zone_embed(tz)
+                await apply_d2r_update("terror_zone", embed, (tz.get("lastUpdate") or {}).get("seconds"))
+                delay = next_tz_poll_delay(tz)
+                logger.info("Next Terror Zone poll in %.0fs", delay)
     except Exception:
         logger.exception("poll_terror_zone failed")
         delay = 120.0
-    poll_terror_zone.change_interval(seconds=delay)
+    # Never let the interval be None/0/tiny - that would hammer the API.
+    poll_terror_zone.change_interval(seconds=max(30.0, float(delay or 120.0)))
 
 
 def build_dclone_embed(payload: dict) -> discord.Embed:
@@ -452,7 +475,8 @@ async def poll_dclone():
     except Exception:
         logger.exception("poll_dclone failed")
         delay = 120.0
-    poll_dclone.change_interval(seconds=delay)
+    # Never let the interval be None/0/tiny - that would hammer the API.
+    poll_dclone.change_interval(seconds=max(float(DCLONE_POLL_SECONDS), float(delay or 120.0)))
 
 
 STALE_HINTS = {
