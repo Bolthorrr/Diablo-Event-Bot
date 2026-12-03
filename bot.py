@@ -335,27 +335,38 @@ def act_label(act: str) -> str:
 
 
 def build_terror_zone_embed(tz: dict) -> discord.Embed:
+    # New response format shown in the Fly logs
+    current = tz.get("currentTerrorZone") or {}
+    next_zone = tz.get("nextTerrorZone") or {}
+
+    zone = (
+        current.get("zone")
+        or tz.get("current")
+        or (tz.get("highestProbabilityZone") or {}).get("zone")
+    )
+    next_name = next_zone.get("zone") or tz.get("next")
+
+    lines = [f"**{zone}**"] if zone else ["_Current Terror Zone unavailable._"]
+
+    if next_name:
+        lines.append(f"Next: **{next_name}**")
+
+    # Keep the report details when the older response format provides them.
     best = tz.get("highestProbabilityZone") or {}
-    zone = best.get("zone")
     amount = best.get("amount") or 0
+    probability = best.get("probability")
+    if amount:
+        details = [f"{amount} report{'s' if amount != 1 else ''}"]
+        if isinstance(probability, (int, float)):
+            pct = probability * 100 if probability <= 1 else probability
+            details.append(f"{pct:.0f}% confidence")
+        lines.append(" · ".join(details))
+
     last_ts = (tz.get("lastUpdate") or {}).get("seconds")
-    link = f"[d2runewizard.com]({tz.get('providedBy') or TZ_PROVIDED_BY})"
-
-    lines = []
-    if zone and amount > 0:
-        lines.append(f"**{zone}**")
-        detail = [act_label(best.get("act"))]
-        prob = best.get("probability")
-        if isinstance(prob, (int, float)):
-            pct = prob * 100 if prob <= 1 else prob
-            detail.append(f"{pct:.0f}% confidence")
-        detail.append(f"{amount} report{'s' if amount != 1 else ''}")
-        lines.append(" · ".join(d for d in detail if d))
-    else:
-        lines.append("_No reports yet for this rotation._")
-
     if last_ts:
         lines.append(f"Last reported <t:{int(last_ts)}:R>")
+
+    link = f"[d2runewizard.com]({tz.get('providedBy') or TZ_PROVIDED_BY})"
     lines.append(f"Data: {link}")
 
     return discord.Embed(
@@ -396,23 +407,37 @@ async def poll_terror_zone():
             delay = retry
             logger.warning("Terror Zone poll returned no payload - retrying in %ss", retry)
         else:
-            tz = payload.get("terrorZone")
-            if not tz:
-                logger.error("Terror Zone response has no 'terrorZone' key: %s", str(payload)[:500])
+            # Accept both the older {"terrorZone": {...}} shape and the
+            # current/next shape seen in the Fly logs.
+            tz = payload.get("terrorZone") or payload
+
+            has_zone = (
+                (tz.get("currentTerrorZone") or {}).get("zone")
+                or tz.get("current")
+                or (tz.get("highestProbabilityZone") or {}).get("zone")
+            )
+            if not has_zone:
+                logger.error("Unrecognized Terror Zone response: %s", str(payload)[:500])
                 delay = 120.0
             else:
-                logger.info(
-                    "Terror Zone payload: best=%r lastUpdate=%r",
-                    tz.get("highestProbabilityZone"), tz.get("lastUpdate"),
-                )
+                logger.info("Terror Zone payload: %s", str(payload)[:500])
                 embed = build_terror_zone_embed(tz)
-                await apply_d2r_update("terror_zone", embed, (tz.get("lastUpdate") or {}).get("seconds"))
-                delay = next_tz_poll_delay(tz)
+
+                # The new response has no lastUpdate field. Record when this
+                # successful fetch happened so the stale check tracks polling.
+                api_last_ts = (tz.get("lastUpdate") or {}).get("seconds")
+                fetched_ts = api_last_ts or datetime.now(timezone.utc).timestamp()
+                await apply_d2r_update("terror_zone", embed, fetched_ts)
+
+                # The new response has no report amount for TTL calculation.
+                delay = 60.0 if "currentTerrorZone" in tz or "current" in tz \
+                    else next_tz_poll_delay(tz)
                 logger.info("Next Terror Zone poll in %.0fs", delay)
     except Exception:
         logger.exception("poll_terror_zone failed")
         delay = 120.0
-    # Never let the interval be None/0/tiny - that would hammer the API.
+
+    # Apply the chosen poll or retry delay after every attempt.
     poll_terror_zone.change_interval(seconds=max(30.0, float(delay or 120.0)))
 
 
@@ -536,7 +561,8 @@ async def check_staleness():
                     verb = "still hasn't" if last_alert_str else "hasn't"
                     await alert_channel.send(
                         f"⚠️ **{SLOT_LABELS[slot]}** ({group.upper()}) {verb} updated in "
-                        f"{age.days}d {age.seconds // 3600}h - {STALE_HINTS[group]}"
+                        f"{age.days}d {age.seconds // 3600}h - "
+                        f"{('the Terror Zone endpoint has not returned valid data recently; check Fly logs.' if group == 'd2r' and slot == 'terror_zone' else STALE_HINTS[group])}"
                     )
                     alerted[key] = now.isoformat()
                     changed = True
