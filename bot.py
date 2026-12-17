@@ -1,7 +1,9 @@
+import asyncio
 import json
 import logging
 import logging.handlers
 import os
+import time
 from datetime import datetime, timedelta, timezone
 
 import aiohttp
@@ -14,8 +16,13 @@ from config import (
     TRACKER_CHANNEL_ID,
     ALERT_CHANNEL_ID,
     STATE_FILE_PATH,
+    D2TZ_API_TOKEN,
 )
 from storage import load_state, save_state
+from tz_provider import (
+    d2tz_description, fetch_d2tz, next_d2tz_poll_delay,
+    retry_after_seconds, rotation_grace_remaining,
+)
 
 # ---------------------------
 # LOGGING
@@ -44,6 +51,8 @@ intents.message_content = True
 bot = discord.Client(intents=intents)
 
 state = load_state(STATE_FILE_PATH)
+_send_locks = {"d2r": asyncio.Lock(), "d4": asyncio.Lock()}
+_d2r_dirty = False
 
 D2R_SLOT_ORDER = ["dclone", "terror_zone"]
 D4_SLOT_ORDER = ["world_boss", "helltide", "legion_event"]
@@ -101,10 +110,9 @@ HISTORY_SCAN_LIMIT = 200
 # D4 events are sourced from Discord's "Follow Channel" crossposting
 # Helltides.com's alert channels into #event-integration (see identify_slot).
 #
-# D2R events (Terror Zone, Diablo Clone) are now polled directly from the
-# d2runewizard API. For those, "last updated" is the API's own lastUpdate
-# timestamp (when a player last reported), so a stale alert means either the
-# API is unreachable/erroring OR nobody has reported in a while.
+# Terror Zone polls D2TZ first, with D2Runewizard as fallback. "Last updated"
+# means the most recent usable response (a long active window stays healthy).
+# Diablo Clone retains its existing source-reported freshness policy.
 STALE_THRESHOLDS = {
     "d4": {
         "helltide": timedelta(hours=3),
@@ -192,7 +200,14 @@ async def catch_up_on_missed_events(integration_channel: discord.TextChannel) ->
     save_state(STATE_FILE_PATH, state)
 
 
-async def rebuild_and_send(channel: discord.TextChannel, group: str) -> None:
+async def rebuild_and_send(channel: discord.TextChannel, group: str) -> bool:
+    # API polls can overlap. Serialize edits and rebuild from the latest
+    # state only after taking the lock, so an older snapshot can't win.
+    async with _send_locks[group]:
+        return await _rebuild_and_send(channel, group)
+
+
+async def _rebuild_and_send(channel: discord.TextChannel, group: str) -> bool:
     """
     Rebuilds the full embed list (plus header text) for a group from stored
     state and either edits the existing standing message or creates a new
@@ -248,10 +263,10 @@ async def rebuild_and_send(channel: discord.TextChannel, group: str) -> None:
             logger.warning("Standing message for %s missing (deleted?) - will recreate.", group)
         except discord.Forbidden:
             logger.error("Missing permission to fetch standing message for %s.", group)
-            return
+            return False
         except discord.HTTPException as exc:
             logger.error("Discord API error fetching standing message for %s: %s", group, exc)
-            return
+            return False
 
     try:
         if message:
@@ -262,8 +277,11 @@ async def rebuild_and_send(channel: discord.TextChannel, group: str) -> None:
             save_state(STATE_FILE_PATH, state)
     except discord.Forbidden:
         logger.error("Missing permission to send/edit standing message for %s.", group)
+        return False
     except discord.HTTPException as exc:
         logger.error("Discord API error sending/editing standing message for %s: %s", group, exc)
+        return False
+    return True
 
 
 # ---------------------------
@@ -276,6 +294,8 @@ async def fetch_d2r_json(url: str):
     retry_delay_seconds is how long to wait before trying again.
     """
     if not D2R_CONTACT:
+        if url == TZ_URL:
+            state["tz_errors"]["D2Runewizard"] = "D2R_CONTACT not configured"
         logger.error("D2R_CONTACT env var is not set - d2runewizard requires it. Skipping poll of %s.", url)
         return None, 600
 
@@ -286,10 +306,16 @@ async def fetch_d2r_json(url: str):
                 if resp.status != 200:
                     body = (await resp.text())[:300]
                     logger.error("d2runewizard %s returned HTTP %s: %s", url, resp.status, body)
+                    if url == TZ_URL:
+                        state["tz_errors"]["D2Runewizard"] = f"HTTP {resp.status}"
+                    if resp.status == 429:
+                        return None, retry_after_seconds(resp.headers.get("Retry-After"))
                     # A 401 (bad/missing headers) is cached for 600s upstream.
                     return None, 600 if resp.status == 401 else 120
                 body = await resp.text()
                 if not body.strip():
+                    if url == TZ_URL:
+                        state["tz_errors"]["D2Runewizard"] = "empty response"
                     # Seen on the Terror Zone endpoint: HTTP 200 with a
                     # zero-length body. Treat it as an upstream outage and
                     # back off - never fall through with no retry delay.
@@ -299,7 +325,9 @@ async def fetch_d2r_json(url: str):
                     )
                     return None, 120
                 return json.loads(body), None
-    except Exception:
+    except Exception as exc:
+        if url == TZ_URL:
+            state["tz_errors"]["D2Runewizard"] = f"request failed ({type(exc).__name__})"
         logger.exception("Failed to fetch %s", url)
         return None, 120
 
@@ -309,24 +337,27 @@ async def apply_d2r_update(slot: str, embed: discord.Embed, last_ts) -> None:
     Stores a freshly built D2R embed + the API's own last-update time, and
     re-renders the standing message only if the embed content changed.
     """
+    global _d2r_dirty
     new_data = embed_to_stored_dict(embed)
     changed = state["d2r_embeds"].get(slot) != new_data
     state["d2r_embeds"][slot] = new_data
 
     if last_ts:
         state["d2r_last_updated"][slot] = datetime.fromtimestamp(last_ts, tz=timezone.utc).isoformat()
-    elif slot not in state["d2r_last_updated"]:
+    elif not state["d2r_last_updated"].get(slot):
         state["d2r_last_updated"][slot] = datetime.now(timezone.utc).isoformat()
 
     save_state(STATE_FILE_PATH, state)
 
-    if changed:
+    if changed or _d2r_dirty:
         tracker_channel = bot.get_channel(TRACKER_CHANNEL_ID)
         if tracker_channel is None:
+            _d2r_dirty = True
             logger.error("Tracker channel %s not found - check TRACKER_CHANNEL_ID and bot permissions.", TRACKER_CHANNEL_ID)
             return
-        await rebuild_and_send(tracker_channel, "d2r")
-        logger.info("D2R %s updated and message re-rendered.", slot)
+        _d2r_dirty = not await rebuild_and_send(tracker_channel, "d2r")
+        if not _d2r_dirty:
+            logger.info("D2R %s updated and message re-rendered.", slot)
 
 
 def act_label(act: str) -> str:
@@ -365,6 +396,8 @@ def build_terror_zone_embed(tz: dict) -> discord.Embed:
     last_ts = (tz.get("lastUpdate") or {}).get("seconds")
     if last_ts:
         lines.append(f"Last reported <t:{int(last_ts)}:R>")
+    else:
+        lines.append("_Source report time unavailable._")
 
     link = f"[d2runewizard.com]({tz.get('providedBy') or TZ_PROVIDED_BY})"
     lines.append(f"Data: {link}")
@@ -377,68 +410,163 @@ def build_terror_zone_embed(tz: dict) -> discord.Embed:
 
 
 def next_tz_poll_delay(tz: dict) -> float:
-    """
-    Honors the documented cache TTL: 30s minimum, 60s once there are
-    reports, amount*60s when amount > 3 - but never longer than the time
-    until the next 30-minute rotation boundary, so we always re-check right
-    after a rotation.
-    """
+    # Respect the fallback provider's report-dependent cache TTL.
     amount = (tz.get("highestProbabilityZone") or {}).get("amount") or 0
-    if amount <= 0:
-        ttl = 30
-    elif amount <= 3:
-        ttl = 60
-    else:
-        ttl = amount * 60
+    return max(120.0, float(amount * 60) if amount > 3 else 120.0)
 
-    now = datetime.now(timezone.utc)
-    next_boundary = now.replace(second=0, microsecond=0) + timedelta(minutes=30 - now.minute % 30)
-    until_boundary = (next_boundary - now).total_seconds() + 2
-    return max(30.0, min(float(ttl), until_boundary))
+
+def validate_rune_tz(payload, now):
+    """Reject known-stale reports and malformed fallback responses."""
+    if not isinstance(payload, dict):
+        raise ValueError("invalid response")
+    tz = payload.get("terrorZone") or payload
+    if not isinstance(tz, dict):
+        raise ValueError("invalid zone")
+    current = tz.get("currentTerrorZone") or {}
+    best = tz.get("highestProbabilityZone") or {}
+    zone = current.get("zone") or tz.get("current") or best.get("zone")
+    if not isinstance(zone, str) or not zone.strip():
+        raise ValueError("missing current zone")
+    report = (tz.get("lastUpdate") or {}).get("seconds")
+    if report is not None:
+        if type(report) not in (int, float) or not 0 < report <= now:
+            raise ValueError("invalid report time")
+        if now - report > STALE_THRESHOLDS["d2r"]["terror_zone"].total_seconds():
+            raise ValueError("source report is stale")
+    return tz
+
+
+async def record_tz_provider(provider, embed, valid_until=None):
+    """Record successful validation, even if a long event is unchanged."""
+    state["tz_provider"] = provider
+    state["tz_valid_until"] = valid_until
+    if provider == "D2TZ":
+        # Preserve the most recent D2TZ expiry even when a fallback later
+        # replaces the displayed embed, so a restart cannot bypass grace.
+        state["d2tz_last_end"] = valid_until
+    state["tz_errors"].pop(provider, None)
+    await apply_d2r_update("terror_zone", embed, datetime.now(timezone.utc).timestamp())
+
+    # Persist transition notices across restarts. An unavailable alert channel
+    # is logged, and the notice is retried during the next successful poll.
+    previous = state.get("tz_announced_provider")
+    if previous == provider:
+        return
+    text = None
+    if provider == "D2Runewizard":
+        reason = state["tz_errors"].get("D2TZ", "unavailable")
+        text = (
+            "⚠️ **Terror Zone (D2R) — using fallback**\n"
+            f"D2TZ: {reason}. D2Runewizard returned usable zone data."
+        )
+    elif previous == "D2Runewizard":
+        text = "✅ **Terror Zone (D2R) — D2TZ restored.** Resumed primary provider."
+
+    if text:
+        channel = bot.get_channel(ALERT_CHANNEL_ID)
+        if channel is None:
+            logger.error("Cannot send TZ provider notice: alert channel unavailable.")
+            return
+        try:
+            await channel.send(text)
+        except discord.HTTPException:
+            logger.exception("Cannot send TZ provider notice; will retry.")
+            return
+
+    state["tz_announced_provider"] = provider
+    save_state(STATE_FILE_PATH, state)
+
+
+# Independent due times let the primary recover even if the fallback is
+# rate-limited. Never call a provider before its own next permitted poll.
+_tz_primary_due = 0.0
+_tz_fallback_due = 0.0
+_tz_primary_failed = False
+_tz_primary_failures = 0
 
 
 @tasks.loop(seconds=60)
 async def poll_terror_zone():
-    delay = 60.0
+    global _tz_primary_due, _tz_fallback_due, _tz_primary_failed, _tz_primary_failures
+    tick_started = time.monotonic()
     try:
-        logger.info("Polling Terror Zone endpoint...")
-        payload, retry = await fetch_d2r_json(TZ_URL)
-        if payload is None:
-            delay = retry
-            logger.warning("Terror Zone poll returned no payload - retrying in %ss", retry)
-        else:
-            # Accept both the older {"terrorZone": {...}} shape and the
-            # current/next shape seen in the Fly logs.
-            tz = payload.get("terrorZone") or payload
+        previous_end = state.get("d2tz_last_end")
+        # Migrate the first version of the stored D2TZ state.
+        if previous_end is None and state.get("tz_provider") == "D2TZ":
+            previous_end = state.get("tz_valid_until")
+        remaining_grace = rotation_grace_remaining(previous_end, time.time())
+        if remaining_grace:
+            _tz_primary_due = max(_tz_primary_due, time.monotonic() + remaining_grace)
+            logger.info("D2TZ rotation grace: waiting %.0fs before requesting fresh data.", remaining_grace)
 
-            has_zone = (
-                (tz.get("currentTerrorZone") or {}).get("zone")
-                or tz.get("current")
-                or (tz.get("highestProbabilityZone") or {}).get("zone")
-            )
-            if not has_zone:
-                logger.error("Unrecognized Terror Zone response: %s", str(payload)[:500])
-                delay = 120.0
+        if time.monotonic() >= _tz_primary_due:
+            logger.info("Polling D2TZ Terror Zone endpoint...")
+            tz, error, delay = await fetch_d2tz(D2TZ_API_TOKEN)
+            if tz is not None:
+                _tz_primary_failed = False
+                _tz_primary_failures = 0
+                next_delay = next_d2tz_poll_delay(tz["end"], time.time())
+                _tz_primary_due = time.monotonic() + next_delay
+                logger.info("Next D2TZ check in %.0fs (rotation grace: 60s).", next_delay)
+                embed = discord.Embed(
+                    title="Terror Zone",
+                    description=d2tz_description(tz),
+                    color=discord.Color.dark_red(),
+                )
+                await record_tz_provider("D2TZ", embed, tz["end"])
             else:
-                logger.info("Terror Zone payload: %s", str(payload)[:500])
-                embed = build_terror_zone_embed(tz)
+                _tz_primary_failed = True
+                _tz_primary_failures += 1
+                delay = max(delay, min(900, 120 * 2 ** min(_tz_primary_failures - 1, 3)))
+                _tz_primary_due = time.monotonic() + delay
+                state["tz_errors"]["D2TZ"] = error
+                logger.warning("D2TZ unavailable: %s; next primary poll in %ss", error, delay)
 
-                # The new response has no lastUpdate field. Record when this
-                # successful fetch happened so the stale check tracks polling.
-                api_last_ts = (tz.get("lastUpdate") or {}).get("seconds")
-                fetched_ts = api_last_ts or datetime.now(timezone.utc).timestamp()
-                await apply_d2r_update("terror_zone", embed, fetched_ts)
+        if _tz_primary_failed and time.monotonic() >= _tz_fallback_due:
+            logger.info("Polling D2Runewizard Terror Zone fallback...")
+            payload, retry = await fetch_d2r_json(TZ_URL)
+            _tz_fallback_due = time.monotonic() + max(120.0, float(retry or 120.0))
+            if payload is not None:
+                try:
+                    tz = validate_rune_tz(payload, datetime.now(timezone.utc).timestamp())
+                    _tz_fallback_due = time.monotonic() + next_tz_poll_delay(tz)
+                    embed = build_terror_zone_embed(tz)
+                except (ValueError, TypeError, AttributeError, OverflowError) as exc:
+                    state["tz_errors"]["D2Runewizard"] = "unusable or stale zone response"
+                    logger.warning("Fallback rejected: %s", type(exc).__name__)
+                else:
+                    await record_tz_provider("D2Runewizard", embed)
 
-                # The new response has no report amount for TTL calculation.
-                delay = 60.0 if "currentTerrorZone" in tz or "current" in tz \
-                    else next_tz_poll_delay(tz)
-                logger.info("Next Terror Zone poll in %.0fs", delay)
+        if _tz_primary_failed:
+            # An expired window must not be presented as live just because
+            # neither replacement provider responded. Keep the last-known
+            # details and its original freshness time.
+            last = state["d2r_last_updated"].get("terror_zone")
+            end = state.get("tz_valid_until")
+            now = datetime.now(timezone.utc)
+            if last and (
+                (end is not None and now.timestamp() > end)
+                or now - datetime.fromisoformat(last) > STALE_THRESHOLDS["d2r"]["terror_zone"]
+            ):
+                data = state["d2r_embeds"].get("terror_zone")
+                if data and not data.get("title", "").endswith("— last known"):
+                    old = discord.Embed.from_dict(data)
+                    old.title = "Terror Zone — last known"
+                    warning = "⚠️ **No fresh Terror Zone data.** The details below may no longer be current."
+                    old.description = (warning + "\n\n" + (old.description or "").replace(
+                        "**Now terrorized**", "**Previously reported zones**", 1
+                    ))[:4096]
+                    await apply_d2r_update("terror_zone", old, datetime.fromisoformat(last).timestamp())
+        save_state(STATE_FILE_PATH, state)
     except Exception:
         logger.exception("poll_terror_zone failed")
-        delay = 120.0
+        _tz_primary_due = max(_tz_primary_due, time.monotonic() + 120)
+        _tz_fallback_due = max(_tz_fallback_due, time.monotonic() + 120)
 
-    # Apply the chosen poll or retry delay after every attempt.
-    poll_terror_zone.change_interval(seconds=max(30.0, float(delay or 120.0)))
+    due = min(_tz_primary_due, _tz_fallback_due) if _tz_primary_failed else _tz_primary_due
+    # discord.py measures relative intervals from the start of this tick.
+    # A small scheduling cushion avoids an early wake-up just before grace ends.
+    poll_terror_zone.change_interval(seconds=max(1.0, due - tick_started + 0.25))
 
 
 def build_dclone_embed(payload: dict) -> discord.Embed:
@@ -559,15 +687,37 @@ async def check_staleness():
                 )
                 if due:
                     verb = "still hasn't" if last_alert_str else "hasn't"
-                    await alert_channel.send(
-                        f"⚠️ **{SLOT_LABELS[slot]}** ({group.upper()}) {verb} updated in "
-                        f"{age.days}d {age.seconds // 3600}h - "
-                        f"{('the Terror Zone endpoint has not returned valid data recently; check Fly logs.' if group == 'd2r' and slot == 'terror_zone' else STALE_HINTS[group])}"
-                    )
+                    hint = STALE_HINTS[group]
+                    if key == "d2r/terror_zone":
+                        errors = state.get("tz_errors", {})
+                        details = "; ".join(
+                            f"{source}: {errors[source]}"
+                            for source in ("D2TZ", "D2Runewizard") if source in errors
+                        )
+                        hint = "Neither provider has returned usable Terror Zone data recently."
+                        if details:
+                            hint += f" Last errors: {details}."
+                    try:
+                        await alert_channel.send(
+                            f"⚠️ **{SLOT_LABELS[slot]}** ({group.upper()}) {verb} updated in "
+                            f"{age.days}d {age.seconds // 3600}h - {hint}"
+                        )
+                    except discord.HTTPException:
+                        logger.exception("Cannot send staleness alert for %s; will retry.", key)
+                        continue
                     alerted[key] = now.isoformat()
                     changed = True
                     logger.warning("Staleness alert sent for %s (age: %s)", key, age)
             elif key in alerted:
+                if key == "d2r/terror_zone":
+                    try:
+                        await alert_channel.send(
+                            "✅ **Terror Zone (D2R) — feed restored.** "
+                            f"Usable data received from {state.get('tz_provider') or 'the provider'}."
+                        )
+                    except discord.HTTPException:
+                        logger.exception("Cannot send recovery alert for %s; will retry.", key)
+                        continue
                 del alerted[key]
                 changed = True
                 logger.info("Staleness cleared for %s - fresh data received.", key)

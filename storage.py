@@ -11,6 +11,11 @@ DEFAULT_STATE = {
     "d4_embeds": {"helltide": None, "legion_event": None, "world_boss": None},
     "d2r_last_updated": {"terror_zone": None, "dclone": None},
     "d4_last_updated": {"helltide": None, "legion_event": None, "world_boss": None},
+    "tz_provider": None,
+    "tz_valid_until": None,
+    "d2tz_last_end": None,
+    "tz_announced_provider": None,
+    "tz_errors": {},
     "stale_alerted": [],
 }
 
