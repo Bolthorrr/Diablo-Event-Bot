@@ -6,7 +6,8 @@ from email.utils import parsedate_to_datetime
 import aiohttp
 
 D2TZ_URL = "https://api.d2tz.info/public/tz"
-D2TZ_POLL_SECONDS = 120
+D2TZ_POLL_SECONDS = 600  # periodic health check during an active window
+D2TZ_ROTATION_GRACE_SECONDS = 60  # allow provider ingestion/sync after expiration
 IMMUNITIES = {
     "ph": "⚔️ Physical", "m": "✨ Magic", "p": "☠️ Poison",
     "l": "⚡ Lightning", "f": "🔥 Fire", "c": "❄️ Cold",
@@ -28,17 +29,54 @@ def retry_after_seconds(value, default=600):
     return max(default, seconds) if math.isfinite(seconds) else default
 
 
-def normalize_d2tz(payload, now):
-    """Return a validated *currently active* window, or raise ValueError.
+def next_d2tz_poll_delay(end, now):
+    """Check regularly, except during the provider's rotation grace period."""
+    if now + D2TZ_POLL_SECONDS < end:
+        return D2TZ_POLL_SECONDS
+    # If the ordinary check would land at/past expiry, target expiry + 60s
+    # instead. This can be earlier or slightly later than the 10-minute check.
+    return max(1.0, end + D2TZ_ROTATION_GRACE_SECONDS - now)
 
-    D2TZ explicitly provides start and end times. A window may last weeks:
-    do not infer freshness from the age of the start timestamp alone.
+
+def rotation_grace_remaining(end, now):
+    """Honor the previously reported expiry even after a process restart."""
+    if type(end) is int and end <= now < end + D2TZ_ROTATION_GRACE_SECONDS:
+        return end + D2TZ_ROTATION_GRACE_SECONDS - now
+    return 0.0
+
+
+def normalize_d2tz(payload, now):
+    """Accept both the documented array and the observed single-object shape.
+
+    Ignore prior/future windows and select the newest valid active one.
+    A window may last weeks: its start time alone is not a freshness signal.
     """
+    if isinstance(payload, dict):
+        return _normalize_window(payload, now)
+    if isinstance(payload, list):
+        active = []
+        for entry in payload:
+            try:
+                active.append(_normalize_window(entry, now))
+            except ValueError:
+                continue
+        if active:
+            return max(active, key=lambda window: window["start"])
+        raise ValueError("no currently active zone window")
+    raise ValueError("response is not an object or array")
+
+
+def _normalize_window(payload, now):
     if not isinstance(payload, dict):
         raise ValueError("response is not an object")
-    start, end = payload.get("time"), payload.get("end_time")
-    if type(start) is not int or type(end) is not int:
-        raise ValueError("missing or invalid start/end timestamps")
+    start = payload.get("time")
+    if type(start) is not int:
+        raise ValueError("missing or invalid start timestamp")
+    # The API documentation specifies a one-hour default when this field
+    # is omitted; a supplied end time always takes precedence (e.g. 30m).
+    end = payload.get("end_time", start + 3600)
+    if type(end) is not int:
+        raise ValueError("invalid end timestamp")
     if not 0 < start <= now <= end or end <= start:
         raise ValueError("zone window is not currently active")
     if end > 253402300799:  # upper bound for Python/Discord timestamp formatting
