@@ -19,7 +19,10 @@ from config import (
     D2TZ_API_TOKEN,
 )
 from storage import load_state, save_state
-from tz_provider import D2TZ_POLL_SECONDS, d2tz_description, fetch_d2tz, retry_after_seconds
+from tz_provider import (
+    d2tz_description, fetch_d2tz, next_d2tz_poll_delay,
+    retry_after_seconds, rotation_grace_remaining,
+)
 
 # ---------------------------
 # LOGGING
@@ -437,6 +440,10 @@ async def record_tz_provider(provider, embed, valid_until=None):
     """Record successful validation, even if a long event is unchanged."""
     state["tz_provider"] = provider
     state["tz_valid_until"] = valid_until
+    if provider == "D2TZ":
+        # Preserve the most recent D2TZ expiry even when a fallback later
+        # replaces the displayed embed, so a restart cannot bypass grace.
+        state["d2tz_last_end"] = valid_until
     state["tz_errors"].pop(provider, None)
     await apply_d2r_update("terror_zone", embed, datetime.now(timezone.utc).timestamp())
 
@@ -481,14 +488,26 @@ _tz_primary_failures = 0
 @tasks.loop(seconds=60)
 async def poll_terror_zone():
     global _tz_primary_due, _tz_fallback_due, _tz_primary_failed, _tz_primary_failures
+    tick_started = time.monotonic()
     try:
+        previous_end = state.get("d2tz_last_end")
+        # Migrate the first version of the stored D2TZ state.
+        if previous_end is None and state.get("tz_provider") == "D2TZ":
+            previous_end = state.get("tz_valid_until")
+        remaining_grace = rotation_grace_remaining(previous_end, time.time())
+        if remaining_grace:
+            _tz_primary_due = max(_tz_primary_due, time.monotonic() + remaining_grace)
+            logger.info("D2TZ rotation grace: waiting %.0fs before requesting fresh data.", remaining_grace)
+
         if time.monotonic() >= _tz_primary_due:
             logger.info("Polling D2TZ Terror Zone endpoint...")
             tz, error, delay = await fetch_d2tz(D2TZ_API_TOKEN)
             if tz is not None:
                 _tz_primary_failed = False
                 _tz_primary_failures = 0
-                _tz_primary_due = time.monotonic() + D2TZ_POLL_SECONDS
+                next_delay = next_d2tz_poll_delay(tz["end"], time.time())
+                _tz_primary_due = time.monotonic() + next_delay
+                logger.info("Next D2TZ check in %.0fs (rotation grace: 60s).", next_delay)
                 embed = discord.Embed(
                     title="Terror Zone",
                     description=d2tz_description(tz),
@@ -545,7 +564,9 @@ async def poll_terror_zone():
         _tz_fallback_due = max(_tz_fallback_due, time.monotonic() + 120)
 
     due = min(_tz_primary_due, _tz_fallback_due) if _tz_primary_failed else _tz_primary_due
-    poll_terror_zone.change_interval(seconds=max(30.0, due - time.monotonic()))
+    # discord.py measures relative intervals from the start of this tick.
+    # A small scheduling cushion avoids an early wake-up just before grace ends.
+    poll_terror_zone.change_interval(seconds=max(1.0, due - tick_started + 0.25))
 
 
 def build_dclone_embed(payload: dict) -> discord.Embed:
